@@ -472,11 +472,33 @@ class _PrefixedAsyncReader:
     def __init__(self, reader: asyncio.StreamReader, initial_bytes: bytes = b"") -> None:
         self._reader = reader
         self._buffer = bytearray(initial_bytes)
+        # Count of bytes handed to callers so far (less any returned by unread).
+        self._position = 0
+
+    @property
+    def position(self) -> int:
+        """Stream offset of the next byte a read will return."""
+
+        return self._position
+
+    @property
+    def buffered_end_position(self) -> int:
+        """Stream offset strictly past every byte already received but not yet read.
+
+        Anything that starts at or after this offset arrived after the call.
+        """
+
+        return (
+            self._position
+            + len(self._buffer)
+            + len(getattr(self._reader, "_buffer", b""))
+        )
 
     def unread(self, data: bytes) -> None:
         """Return bytes to the front of the stream so the next read sees them."""
 
         self._buffer[:0] = data
+        self._position -= len(data)
 
     async def discard_available(self, idle_timeout: float = 0.02) -> int:
         """Drop the bytes already buffered, plus any that follow within a short gap.
@@ -497,8 +519,10 @@ class _PrefixedAsyncReader:
             try:
                 chunk = await asyncio.wait_for(self._reader.read(4096), timeout=idle_timeout)
             except asyncio.TimeoutError:
+                self._position += len(taken)
                 return bytes(taken)
             if not chunk:  # EOF: nothing more to take
+                self._position += len(taken)
                 return bytes(taken)
             taken.extend(chunk)
 
@@ -508,14 +532,17 @@ class _PrefixedAsyncReader:
         if len(self._buffer) >= size:
             data = bytes(self._buffer[:size])
             del self._buffer[:size]
+            self._position += size
             return data
 
         data = bytes(self._buffer)
         self._buffer.clear()
+        self._position += len(data)
         if len(data) == size:
             return data
-        data += await self._reader.readexactly(size - len(data))
-        return data
+        rest = await self._reader.readexactly(size - len(data))
+        self._position += len(rest)
+        return data + rest
 
     async def readuntil(self, separator: bytes = b"\n") -> bytes:
         index = self._buffer.find(separator)
@@ -523,11 +550,15 @@ class _PrefixedAsyncReader:
             end = index + len(separator)
             data = bytes(self._buffer[:end])
             del self._buffer[:end]
+            self._position += end
             return data
 
         data = bytes(self._buffer)
         self._buffer.clear()
-        return data + await self._reader.readuntil(separator)
+        self._position += len(data)
+        rest = await self._reader.readuntil(separator)
+        self._position += len(rest)
+        return data + rest
 
     async def read_at_response(self) -> bytes:
         """Read one AT response terminated by newline or a bounded idle gap.
@@ -562,7 +593,7 @@ class _PrefixedAsyncReader:
                 frame_start = len(data) - HEADER_SIZE
                 candidate = bytes(data[frame_start:])
                 if _looks_like_eybond_frame_start(candidate):
-                    self._buffer[:0] = candidate
+                    self.unread(candidate)
                     return bytes(data[:frame_start])
 
             if byte == b"\n":

@@ -4,7 +4,7 @@ Handoff for AI assistants (Claude or any other) picking up work on this reposito
 in a new chat. **Read this whole file first**, then ask Sean what he wants. It records
 the owner, the current state of his live system, what has been tried, how releases
 and tests work here, and how to check on the running integration. Last updated
-**2026-11-24**, at release **1.0.5**. If the date is much later, re-verify the
+**2026-12-10**, at release **1.0.6**. If the date is much later, re-verify the
 "Current status" section against the live system before relying on it.
 
 ## 1. What this is
@@ -54,10 +54,11 @@ and tests work here, and how to check on the running integration. Last updated
 | 1.0.2 | 2026-10-20 | A truncated reply whose tail arrives alone as the retry's whole answer ("shape B") is reassembled (prefix plus tail, CRC-verified). |
 | 1.0.3 | 2026-10-21 | A cut-off bare 113/93-byte reply is skipped instead of closing the session. A complete reply of the wrong byte count (previous read arriving a slot late) is retried. |
 | 1.0.4 | 2026-11-03 | Third read attempt when cut-short answers are held. A leftover fragment where a frame header should be is dropped and the stream resynchronised (on a session that already delivered a valid frame; at most 2 in a row). |
+| 1.0.6 | 2026-12-10 | Ported from upstream (`515a2ba`, `47a2250`, `09cfa59`, #39): the FC1 heartbeat goes through the request lock and holds it until an FC1 comes back (max 2 s), so it is never written next to an inverter request. Likely root cause of the bare replies on firmware 8.50.x collectors; unproven on Sean's unit. |
 | 1.0.5 | 2026-11-24 | A bare (unenveloped) 8-byte write reply (function 0x06/0x10) is delivered to the one pending write whose first six request bytes it echoes, instead of being dropped by the resync and timing the write out. |
 
-Full notes: [CHANGELOG.md](CHANGELOG.md). Sean had `1.0.4` installed on 2026-11-24;
-1.0.5 was released that day, and he says "Installed" once he has updated in HACS.
+Full notes: [CHANGELOG.md](CHANGELOG.md). Sean had `1.0.5` installed from 2026-11-24;
+1.0.6 was released 2026-12-10, and he says "Installed" once he has updated in HACS.
 Check the installed version with `ha_get_hacs_info` before assuming either.
 
 ## 4. The fault and the code that handles it
@@ -82,6 +83,11 @@ the collector/dongle side:
   0x10, register 331). Eight bytes is header-sized, so before 1.0.5 it was dropped as
   junk and the write timed out although the inverter had answered (Sean's
   `Solar: Apply Inverter Settings` script reported `request_timeout`).
+- **Likely root cause (from upstream, Dec 2026):** before 1.0.6 the heartbeat was
+  written outside the request lock, so it could share a TCP packet with a request;
+  firmware 8.50.x collectors then answer that request bare. After installing 1.0.6,
+  compare the rate of skipped bare replies and truncated replies against the
+  baselines in section 6 to see whether it applied here.
 - **A daily event around 16:00 UTC** (see section 6).
 
 Where it is handled:
@@ -91,7 +97,8 @@ Where it is handled:
 | Tail recovery, prefix hold and reassembly, retry policy | `custom_components/eybond_local/payload/modbus.py`: `recover_read_reply_tail`, `is_read_reply_prefix`, `reassemble_split_read_reply`, `ModbusSession.read_registers` (`_MAX_READ_ATTEMPTS = 3`), `_is_retryable_read_error`, `_note_recovered_read`. Order per attempt: normal parse, tail recovery, prefix reassembly, hold the prefix, log a WARNING, retry. First failure retries once; a second failure retries only while a cut-short prefix is held; timeouts retry once. |
 | Bare/stray reply skipping, header resync | `custom_components/eybond_local/collector/transport/connections.py`: `_skip_cut_off_stray_rtu_reply`, `_resync_after_unrecognised_header` (`_HEADER_RESYNC_LIMIT = 2`, `_HEADER_RESYNC_IDLE_TIMEOUT = 0.05`; only after at least one valid frame this session) |
 | Bare write replies | same file: `_claim_bare_write_reply` (called in `_read_loop` right after the 8 header bytes are read), `_pending_write_request` (filled in `async_send_collector` for forwarded 0x06/0x10 writes), constants `_MODBUS_WRITE_FUNCTIONS`, `_BARE_WRITE_REPLY_LENGTH`, `_BARE_WRITE_REPLY_ECHO`. Claims only a CRC-valid reply echoing the first 6 request bytes of exactly one pending write. Bare write *exception* replies (5 bytes) are not handled; none seen. |
-| Reader helpers | `collector/transport/common.py`: `take_available`, `discard_available`, `_find_trailing_eybond_frame` |
+| Heartbeat serialization (1.0.6) | `connections.py`: `_async_send_heartbeat`, `_answer_heartbeat` (called from the FC1 branch of `_read_loop` with `first_pos`), `_HEARTBEAT_REPLY_TIMEOUT = 2.0`, `_heartbeat_answer`, `_prefixed_reader`, `_async_write(before_write=...)`. Tests: `tests/test_heartbeat_request_serialization.py` (copied from upstream). |
+| Reader helpers | `collector/transport/common.py`: `take_available`, `discard_available`, `_find_trailing_eybond_frame`, and (1.0.6) `_PrefixedAsyncReader.position` / `buffered_end_position` |
 | Retry/reconnect orchestration | `custom_components/eybond_local/runtime/hub/refresh.py` |
 
 Design intent worth keeping: **recover late bytes rather than close the socket**
@@ -131,8 +138,8 @@ count and CRC must match).
   `sleep N; ...` chains, so use `until grep -q ... ; do sleep 10; done`. `tests_ha/`
   needs Home Assistant and runs only in CI ("HA Runtime Tests 2026.9").
 - **Transport baseline.** `tests/test_transport_module_boundaries.py` pins the count of
-  class/function definitions across the transport family files (currently 273
-  definitions, 213 unique) and a SHA-256 of the sorted `Kind:name` list. Adding or
+  class/function definitions across the transport family files (currently 279
+  definitions, 219 unique) and a SHA-256 of the sorted `Kind:name` list. Adding or
   removing any function in those files fails it; recompute the three numbers by
   mirroring the test's `_definitions` logic (it excludes two
   `async_send_auxiliary_read` entries).
@@ -204,9 +211,16 @@ inside the dongle or inverter, not Home Assistant or Sean's automations (those f
 5-minute marks). It does not currently lose polls. If it ever starts to, the first
 experiment is power-cycling the dongle to see whether the timer restarts.
 
-## 7. Current status (2026-11-24)
+## 7. Current status (2026-12-10)
 
-- **Installed:** 1.0.4 since 2026-11-03 about 15:00 UTC; 1.0.5 released 2026-11-24 and not yet confirmed installed.
+- **Installed:** 1.0.5 since 2026-11-24 21:52; 1.0.6 released 2026-12-10, not yet confirmed installed.
+- **25 Nov to 10 Dec (1.0.5):** no lost polls apart from the daily event, which by
+  early December sometimes logs one `Runtime refresh failed: collector_disconnected
+  ... retrying after collector reconnect` and recovers in ~3 s (16:06:15 on 27 Nov,
+  16:07:21 on 1 Dec; drift now ~18 to 20 s/day). The 1.0.5 bare-write path had not
+  fired by 2 Dec. Baselines to compare 1.0.6 against: ~90 truncated first replies a
+  day; a few `Skipped a cut-off unwrapped` lines a week; 2 to 6 lone request
+  timeouts a day.
 - **Lost polls before the fixes:** 20+ per day (20 Oct).
 - **After 1.0.3** (21 Oct to 3 Nov): four lost polls. Two reads cut short twice
   (24 Oct 22:48, 26 Oct 16:26), one `collector_not_connected` (29 Oct 15:57), one
@@ -235,7 +249,7 @@ experiment is power-cycling the dongle to see whether the timer restarts.
 
 ## 8. Upstream tracking
 
-Last checked **2026-11-24** at upstream `2335bdd`. Before that: `03d3681` (18 to 19 Nov),
+Last checked **2026-12-10** at upstream `09cfa59`. Before that: `be9989b` (3 Dec), `a668869` (2 Dec), `bb0fe35` (30 Nov), `6d70ca7` (27 Nov), `2335bdd` (24 Nov), `03d3681` (18 to 19 Nov),
 `347352b` (17 Nov), `165e1cb` (12 Nov), `5a912c7` (7 Nov). Nothing taken so far beyond ideas of our own. Decisions, so the
 same commits are not re-litigated:
 
@@ -254,7 +268,12 @@ same commits are not re-litigated:
 | `7a474ec`, `03d3681` PI18 query length, 09C1 battery fields, NAT scan results, manual Q1 telemetry, learning-history export | skip | other drivers and the setup flow |
 | `5a682dc`, `5cbf18a`, `2335bdd` Anenji 4200 Protocol 1 FC16 writes and Standby-only settings docs | skip | `anenji_4200_protocol_1` profile only |
 | `bd4378d`, `339dbcb` keep the session after a short empty FC4 reply, trace invalid FC4 suffixes | skip | FC4 (input register) empty replies; his reads are FC3. Edits the same `connections.py`/transport code we patched |
-| New drivers and maps (MarsRock, Sandisolar, LVYUAN, SMX-II, short-ASCII, VPHB, BLE diagnostics, support archives) | skip | other hardware |
+| `515a2ba`, `47a2250`, `09cfa59` heartbeat through the request queue | **taken in 1.0.6** | the fork had the same unlocked heartbeat; likely root cause of bare replies |
+| #106 (`a6e9fed`..`be9989b`) bare RTU read fallback, attributed by slave/function/count with a one-address-per-shape guard | skip | Sean's four reads (addr 100/10, 172/12, 201/44, 300/54) each have a unique count, so the guard never declines; his dongle's 93/113-byte strays match his 44/54-register reads. Rewrites the read loop we patched. Upstream keeps bare *write* replies framed (opposite of 1.0.5) |
+| `72cf2f5`, `1804930`, `91d34ef` false battery-supplying-load in Mains | skip | gated to variant `anenji_anj_5kw_48v_wifi` |
+| `b53a3ef` external CT grid power | skip | ANJ-6200-48PL profile, not `anenji_op2_6200` |
+| `a668869` verify endpoint before reconnect writes; `d1bc3140` passive support archives | skip | coordinator/support only |
+| New drivers and maps (FGI-S5000, Xindun 094B, 099E status window, MarsRock, Sandisolar, LVYUAN, SMX-II, short-ASCII, VPHB, BLE diagnostics, support archives) | skip | other hardware |
 
 Check procedure: shallow-clone or fetch upstream, `git log --since=<last check>`,
 read the changelog entries of anything touching `collector/transport/`,
