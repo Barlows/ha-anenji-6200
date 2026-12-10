@@ -64,6 +64,9 @@ _FRAMED_PAYLOAD_COMPLETION_TIMEOUT = 5.0
 # row (no valid frame in between) are dropped and the stream resynchronised;
 # beyond that the session is closed as before.
 _HEADER_RESYNC_LIMIT = 2
+# A collector answers an FC1 heartbeat itself, with no inverter round trip.
+# The heartbeat holds the request lock until an FC1 has come back, or this long.
+_HEARTBEAT_REPLY_TIMEOUT = 2.0
 _HEADER_RESYNC_IDLE_TIMEOUT = 0.05
 
 # A Modbus write reply (function 0x06 or 0x10) is always eight bytes: slave,
@@ -124,6 +127,8 @@ class _CollectorConnection:
         self._tid = TIDCounter()
         self._collector = CollectorInfo(remote_ip=remote_ip_hint)
         self._last_heartbeat_monotonic: float | None = None
+        self._heartbeat_answer: tuple[asyncio.Future[None], int] | None = None
+        self._prefixed_reader: _PrefixedAsyncReader | None = None
         self._last_liveness_monotonic: float | None = None
         self._session_id = ""
         self._session_identity_callback: Callable[[str, str, str], None] | None = None
@@ -389,14 +394,19 @@ class _CollectorConnection:
         self._writer = writer
         self._session_id = str(session_id or "").strip()
         self._session_identity_callback = session_identity_callback
+        self._heartbeat_answer = None
+
+        current_task = asyncio.current_task()
+        # Queued before the session becomes visible: the heartbeat then takes
+        # the request lock first, so no request is written next to the
+        # at-connect FC1.
+        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name=f"eybond_heartbeat_{self._collector.remote_ip}")
+        prefixed_reader = _PrefixedAsyncReader(reader, initial_bytes)
+        self._prefixed_reader = prefixed_reader
+        self._reader_task = asyncio.create_task(self._read_loop(prefixed_reader), name=f"eybond_reader_{self._collector.remote_ip}")
         self._connected.set()
 
         logger.info("Collector connected from %s:%s", self._collector.remote_ip, self._collector.remote_port)
-
-        current_task = asyncio.current_task()
-        self._heartbeat_task = asyncio.create_task(self._heartbeat_loop(), name=f"eybond_heartbeat_{self._collector.remote_ip}")
-        prefixed_reader = _PrefixedAsyncReader(reader, initial_bytes)
-        self._reader_task = asyncio.create_task(self._read_loop(prefixed_reader), name=f"eybond_reader_{self._collector.remote_ip}")
         try:
             await self._reader_task
         finally:
@@ -419,20 +429,83 @@ class _CollectorConnection:
         try:
             while self.connected:
                 tid = self._tid.next()
-                interval = int(self._heartbeat_interval)
-                frame = build_heartbeat_request(tid, interval)
-                await self._async_write(frame)
-                logger.debug("TX FC=1 remote=%s tid=%d interval=%d", self._collector.remote_ip, tid, interval)
+                await self._async_send_heartbeat(tid)
                 await asyncio.sleep(self._heartbeat_interval)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.debug("Heartbeat loop stopped for %s: %s", self._collector.remote_ip, exc)
 
-    async def _async_write(self, frame: bytes, *, owner: SocketSendOwner | None = None) -> None:
+    async def _async_send_heartbeat(self, tid: int) -> None:
+        """Send one FC1 through the request queue and wait for an FC1 back.
+
+        Every other frame on this socket waits for ``_request_lock``; the
+        heartbeat used to write directly, so the collector could receive it
+        together with an inverter request. EyeBond/SmartESS firmware 8.50.x then
+        answers that request as bare Modbus RTU, without the EyeBond envelope
+        (upstream groove-max/ha-eybond-local #39, ported from 515a2ba and
+        47a2250). Holding the lock until an FC1 has arrived keeps exactly one
+        unanswered frame from Home Assistant on the wire.
+
+        Any FC1 that starts after this write counts as the answer: a collector
+        may echo the TID or send a heartbeat of its own.
+        """
+
+        interval = int(self._heartbeat_interval)
+        frame = build_heartbeat_request(tid, interval)
+        owner = SocketSendOwner.capture(self)
+        loop = asyncio.get_running_loop()
+        async with self._request_lock:
+            owner.check(self)
+            answer: asyncio.Future[None] = loop.create_future()
+
+            def arm_answer() -> None:
+                # A peer heartbeat received while waiting for the write lock
+                # precedes this request: arm at the actual write.
+                reader = self._prefixed_reader
+                self._heartbeat_answer = (
+                    answer,
+                    reader.buffered_end_position if reader is not None else 0,
+                )
+
+            try:
+                await self._async_write(frame, owner=owner, before_write=arm_answer)
+                logger.debug("TX FC=1 remote=%s tid=%d interval=%d", self._collector.remote_ip, tid, interval)
+                await asyncio.wait_for(answer, timeout=_HEARTBEAT_REPLY_TIMEOUT)
+            except asyncio.TimeoutError:
+                logger.debug(
+                    "Heartbeat unanswered remote=%s tid=%d waited=%.1f",
+                    self._collector.remote_ip,
+                    tid,
+                    _HEARTBEAT_REPLY_TIMEOUT,
+                )
+            finally:
+                if self._heartbeat_answer is not None and self._heartbeat_answer[0] is answer:
+                    self._heartbeat_answer = None
+                finish_request_future(answer)
+
+    def _answer_heartbeat(self, first_pos: int) -> None:
+        """Release a heartbeat waiting for the first FC1 after its own write."""
+
+        pending = self._heartbeat_answer
+        if pending is None:
+            return
+        answer, min_reply_pos = pending
+        if first_pos >= min_reply_pos and not answer.done():
+            answer.set_result(None)
+
+    async def _async_write(
+        self,
+        frame: bytes,
+        *,
+        owner: SocketSendOwner | None = None,
+        before_write: Callable[[], None] | None = None,
+    ) -> None:
         owner = owner or SocketSendOwner.capture(self)
         async with self._write_lock:
             owner.check(self)
+            if before_write is not None:
+                before_write()
             writer = owner.writer
             writer.write(frame)
             try:
@@ -632,6 +705,7 @@ class _CollectorConnection:
     ) -> None:
         if not isinstance(reader, _PrefixedAsyncReader):
             reader = _PrefixedAsyncReader(reader)
+        self._prefixed_reader = reader
         auxiliary = self._auxiliary_session
         read = auxiliary.read
         self._header_resync_streak = 0
@@ -640,6 +714,7 @@ class _CollectorConnection:
             while not auxiliary.closed:
                 auxiliary.at_boundary = True
                 first = await read(reader.readexactly(1))
+                first_pos = reader.position - len(first)
                 auxiliary.at_boundary = False
                 frame_started = asyncio.get_running_loop().time()
                 auxiliary_claim = auxiliary.claim
@@ -891,6 +966,7 @@ class _CollectorConnection:
                     self._collector.heartbeat_devcode = header.devcode
                     self._collector.heartbeat_payload_hex = payload.hex()
                     self._last_heartbeat_monotonic = observed_at
+                    self._answer_heartbeat(first_pos)
                 elif header.fcode == FC_QUERY_COLLECTOR:
                     pn = _parse_fc2_collector_pn(payload)
                     if pn:
@@ -978,10 +1054,12 @@ class _CollectorConnection:
         writer = self._writer
         self._auxiliary_session.close()
         self._reader = None
+        self._prefixed_reader = None
         self._writer = None
         self._connected.clear()
         self._last_heartbeat_monotonic = None
         self._last_liveness_monotonic = None
+        self._heartbeat_answer = None
         self._session_id = ""
         self._session_identity_callback = None
 

@@ -31,6 +31,39 @@ How to read it:
 
 Nothing yet.
 
+## [1.0.6] - 2026-12-10
+
+A likely cause of the collector's bare (unenveloped) Modbus replies, ported from
+upstream. The keepalive heartbeat (EyeBond function 1) was written straight to the
+socket without waiting for the request queue, so it could reach the collector in
+the same moment, sometimes the same TCP packet, as an inverter request.
+Upstream's packet captures show EyeBond/SmartESS collectors on firmware 8.50.x
+then answering that request as bare Modbus RTU, without the EyeBond envelope: 8 of
+8 session closes on one logger had a heartbeat next to a request
+(groove-max/ha-eybond-local #39, commits `515a2ba`, `47a2250`, `09cfa59`).
+**Not yet proven on this unit**; whether the collector here runs 8.50.x is not
+known. If it applies, `Skipped a cut-off unwrapped Modbus RTU reply`, bare write
+acknowledgements and some truncated replies should become rarer.
+
+### Fixed
+
+- **The heartbeat now waits its turn.** It takes the same request lock as every
+  other frame and holds it until the collector answers with a heartbeat of its own,
+  or for at most 2 seconds. Only one frame from Home Assistant is unanswered on the
+  wire at a time. The heartbeat sent at connect goes out before the first request.
+  A heartbeat already received before ours was written does not count as its
+  answer.
+
+### Not changed
+
+- All of the fork's recovery (1.0.1 to 1.0.5) stays in place as a safety net.
+- The roughly daily ~16:00 collector timeout/reconnect is unrelated.
+
+### Tests
+
+- Upstream's `tests/test_heartbeat_request_serialization.py` (8 tests) is carried
+  over unchanged; all 8 fail on 1.0.5 and pass here.
+
 ## [1.0.5] - 2026-11-24
 
 A register write could be reported as timed out although the inverter had
@@ -461,7 +494,8 @@ The first commits, made directly against the SMG 6200:
 For everything before the fork point, see
 [UPSTREAM_CHANGELOG.md](UPSTREAM_CHANGELOG.md).
 
-[Unreleased]: https://github.com/Barlows/ha-anenji-6200/compare/v1.0.5...HEAD
+[Unreleased]: https://github.com/Barlows/ha-anenji-6200/compare/v1.0.6...HEAD
+[1.0.6]: https://github.com/Barlows/ha-anenji-6200/releases/tag/v1.0.6
 [1.0.5]: https://github.com/Barlows/ha-anenji-6200/releases/tag/v1.0.5
 [1.0.4]: https://github.com/Barlows/ha-anenji-6200/releases/tag/v1.0.4
 [1.0.3]: https://github.com/Barlows/ha-anenji-6200/releases/tag/v1.0.3

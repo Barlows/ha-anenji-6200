@@ -26,7 +26,7 @@ _FAMILY_NAMES = (
 )
 _FAMILY = tuple(_TRANSPORT / name for name in _FAMILY_NAMES)
 _ORIGINAL_DEFINITION_DIGEST = (
-    "63daaae512a150bb3e61193c18b4981aefdc9841e7bc76227de141620d86a9be"
+    "5de840f423c390e850e4db03a76e1e91c35b84106d3d202980542dd3231346dd"
 )
 
 
@@ -71,8 +71,8 @@ class TransportModuleBoundaryTests(unittest.TestCase):
         payload = "\n".join(
             f"{kind}:{name}" for kind, name in sorted(definitions)
         ).encode()
-        self.assertEqual(len(definitions), 274)
-        self.assertEqual(len(set(definitions)), 214)
+        self.assertEqual(len(definitions), 279)
+        self.assertEqual(len(set(definitions)), 219)
         self.assertEqual(hashlib.sha256(payload).hexdigest(), _ORIGINAL_DEFINITION_DIGEST)
 
     def test_auxiliary_reads_are_owned_by_both_socket_implementations(self) -> None:
